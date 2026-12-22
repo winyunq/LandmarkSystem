@@ -132,6 +132,18 @@ public:
 	const FLandmarkInstanceData* FindLandmarkByID(const FString& ID) const;
 	FLandmarkInstanceData* FindMutableLandmarkByID(const FString& ID);
 	const TMap<FString, FLandmarkInstanceData>& GetRegisteredLandmarks() const { return RegisteredLandmarks; }
+
+	/// @brief 获取全图所有已注册城市的权威只读列表（按 ID 稳定排序，O(1) 零拷贝）
+	const TArray<const FLandmarkInstanceData*>& GetAllCities() const { return AllCities; }
+
+	/// @brief 获取指定阵营当前拥有的全部城市权威只读列表（按 ID 稳定排序，O(1) 零拷贝，仅在注册/变更/占领时增量维护）
+	const TArray<const FLandmarkInstanceData*>& GetCitiesForTeam(int32 TeamIndex) const;
+
+	/** Returns all registered landmarks currently owned by TeamIndex. */
+	TArray<FLandmarkInstanceData> GetLandmarksForTeam(int32 TeamIndex) const;
+
+	/** Returns all registered landmarks currently owned by any team in TeamIndices. */
+	TArray<FLandmarkInstanceData> GetLandmarksForTeams(TConstArrayView<int32> TeamIndices) const;
 	uint32 GetLandmarkRevision() const { return LandmarkRevision; }
 	void SetCapitalCity(const FString& LandmarkID, int32 TeamIndex);
 
@@ -238,6 +250,16 @@ private:
 
 	/** Previous gameplay health used to mirror real damage onto the visual-only flag Agent. */
 	TMap<FEntityHandle, float> CityHealthSamples;
+
+	/// 全图已注册城市权威索引（按 ID 升序）
+	TArray<const FLandmarkInstanceData*> AllCities;
+	/// 按阵营分桶的城市权威索引（每桶按 ID 升序，归属变更时增量迁移）
+	TMap<int32, TArray<const FLandmarkInstanceData*>> CitiesByTeam;
+	/// 批量加载地标期间延迟重建索引，加载结束后统一重建一次
+	bool bDeferCityIndexRebuild = false;
+
+	void RebuildCityIndices();
+	void MoveCityIndexEntry(const FLandmarkInstanceData* Landmark, int32 PreviousTeam, int32 NewTeam);
 
 	FDelegateHandle CommandGridResolverHandle;
 	FDelegateHandle UnitDataEnricherHandle;

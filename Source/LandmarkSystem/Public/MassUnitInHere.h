@@ -8,6 +8,8 @@
 #include "LandmarkSettings.h"
 #include "MassUnitInHere.generated.h"
 
+struct FMassEntityManager;
+
 class UMassBattleAgentConfigDataAsset;
 class UStaticMeshComponent;
 
@@ -18,9 +20,9 @@ enum class EUnitHereScalePreset : uint8
     Automatic UMETA(DisplayName = "自动（按单位分类）"),
     Infantry UMETA(DisplayName = "步兵（16）"),
     Vehicle UMETA(DisplayName = "战车（8）"),
-    Tank UMETA(DisplayName = "坦克（4）"),
-    Aircraft UMETA(DisplayName = "飞机（2√2）"),
-    Ship UMETA(DisplayName = "船（2）"),
+    Tank UMETA(DisplayName = "坦克（2）"),
+    Aircraft UMETA(DisplayName = "飞机（4）"),
+    Ship UMETA(DisplayName = "船（1）"),
     Custom UMETA(DisplayName = "自定义")
 };
 
@@ -35,6 +37,10 @@ class LANDMARKSYSTEM_API AMassUnitInHere : public AActor
 
 public:
 	AMassUnitInHere();
+
+	using FSpawnBehavior = TFunction<void(FMassEntityManager&, const FEntityHandle&)>;
+	DECLARE_DELEGATE_RetVal_OneParam(FSpawnBehavior, FResolveSpawnBehavior, const AMassUnitInHere&);
+	static FResolveSpawnBehavior& OnResolveSpawnBehavior();
 
 	/**
 	 * Builds every enabled UnitHere actor in stable actor-name order during the

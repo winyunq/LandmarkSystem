@@ -1,6 +1,7 @@
 // Copyright 2026 Winyunq. All Rights Reserved.
 
 #include "MassUnitInHere.h"
+#include "LandmarkUnitScale.h"
 
 #include "Components/StaticMeshComponent.h"
 #include "DataAssets/MassBattleAgentConfigDataAsset.h"
@@ -74,16 +75,8 @@ EUnitHereScalePreset AMassUnitInHere::GetResolvedScalePreset() const
 
 double AMassUnitInHere::GetResolvedScaleFactor() const
 {
-    switch (GetResolvedScalePreset())
-    {
-    case EUnitHereScalePreset::Infantry: return 16.0;
-    case EUnitHereScalePreset::Vehicle: return 8.0;
-    case EUnitHereScalePreset::Tank: return 4.0;
-    case EUnitHereScalePreset::Aircraft: return 2.0 * FMath::Sqrt(2.0);
-    case EUnitHereScalePreset::Ship: return 2.0;
-    case EUnitHereScalePreset::Custom: return ScaleFactor;
-    default: return 0.0;
-    }
+    const EUnitHereScalePreset Preset = GetResolvedScalePreset();
+    return Preset == EUnitHereScalePreset::Custom ? ScaleFactor : LandmarkUnitScale::GetPresetFactor(Preset);
 }
 
 int32 AMassUnitInHere::GetResolvedScaleIterations() const
@@ -98,38 +91,11 @@ int32 AMassUnitInHere::GetResolvedQuantity() const
     {
         return FMath::Max(1, Quantity);
     }
-    const double Factor = GetResolvedScaleFactor();
-    int32 Iterations = GetResolvedScaleIterations();
-    if (SourceQuantity < 0 || !FMath::IsFinite(Factor) || Factor < 1.0
-        || Iterations < 0 || Iterations > static_cast<int32>(EUnitHereScaleLevel::Division))
-    {
-        return -1;
-    }
-    if (SourceQuantity == 0)
-    {
-        return 0;
-    }
-    // Integer presets use exact ceiling division, including int64 source inputs.
-    // Aircraft pairs of levels are exactly 8:1; do not round sqrt(2) first.
-    double IntegerFactor = Factor;
-    if (GetResolvedScalePreset() == EUnitHereScalePreset::Aircraft && Iterations % 2 == 0)
-    {
-        IntegerFactor = 8.0;
-        Iterations /= 2;
-    }
-    if (IntegerFactor <= MAX_int32 && IntegerFactor == FMath::FloorToDouble(IntegerFactor))
-    {
-        const int64 Divisor = static_cast<int64>(IntegerFactor);
-        int64 Result = SourceQuantity;
-        for (int32 Index = 0; Index < Iterations; ++Index)
-        {
-            Result = Result / Divisor + (Result % Divisor != 0 ? 1 : 0);
-        }
-        return Result <= MAX_int32 ? static_cast<int32>(Result) : -1;
-    }
-    const double Divisor = FMath::Pow(Factor, static_cast<double>(Iterations));
-    const double Result = FMath::CeilToDouble(static_cast<double>(SourceQuantity) / Divisor);
-    return Result <= MAX_int32 ? FMath::Max(1, static_cast<int32>(Result)) : -1;
+    return LandmarkUnitScale::ConvertRawQuantityToEntities(
+        SourceQuantity,
+        GetResolvedScalePreset(),
+        GetResolvedScaleIterations(),
+        ScaleFactor);
 }
 
 void AMassUnitInHere::RefreshQuantity()
@@ -195,6 +161,10 @@ void AMassUnitInHere::UpdatePreview()
 void AMassUnitInHere::BeginPlay()
 {
 	Super::BeginPlay();
+	if (PreviewMeshComponent)
+	{
+		PreviewMeshComponent->SetHiddenInGame(true);
+	}
 	if (!bLevelUnitsInitialized)
 	{
 		InitializeLevelUnits(false);
@@ -216,31 +186,12 @@ int32 AMassUnitInHere::InitializeAllLevelUnits(UWorld& World)
 		return A.GetFName().LexicalLess(B.GetFName());
 	});
 
-	UMassBattleNetworkSubsystem* Network =
-		World.GetSubsystem<UMassBattleNetworkSubsystem>();
-	if (!Network)
-	{
-		UE_LOG(LogTemp, Error,
-			TEXT("MassUnitInHere level initialization has no MassBattle network subsystem."));
-		return 0;
-	}
-	if (!Network->BeginLevelInitialization())
-	{
-		return 0;
-	}
-	ON_SCOPE_EXIT
-	{
-		Network->EndLevelInitialization();
-	};
-
 	int32 CompletedFormations = 0;
 	int64 CompletedEntities = 0;
 	for (AMassUnitInHere* Placement : Placements)
 	{
-		const int32 PlacementQuantity = Placement
-			? Placement->GetResolvedQuantity()
-			: 0;
-		if (Placement && Placement->InitializeLevelUnits(true))
+		const int32 PlacementQuantity = Placement->GetResolvedQuantity();
+		if (Placement->InitializeLevelUnits(true))
 		{
 			++CompletedFormations;
 			CompletedEntities += PlacementQuantity;
@@ -250,22 +201,9 @@ int32 AMassUnitInHere::InitializeAllLevelUnits(UWorld& World)
 	// national government objectives) only while this shared Tick-0 scope is
 	// still active. Runtime synchronous spawning is intentionally rejected in
 	// network play outside the level-initialization or command scope.
-	const bool bAllPlacementsCompleted =
-		CompletedFormations == Placements.Num();
-	if (bAllPlacementsCompleted)
+	if (ULandmarkSubsystem* Landmarks = World.GetSubsystem<ULandmarkSubsystem>())
 	{
-		if (ULandmarkSubsystem* Landmarks =
-			World.GetSubsystem<ULandmarkSubsystem>())
-		{
-			Landmarks->NotifyMapInitializationReady();
-		}
-	}
-	else
-	{
-		UE_LOG(LogTemp, Error,
-			TEXT("MassUnitInHere LEVEL_INIT failed closed: only %d/%d formations completed; Tick 0 will not be released as map-ready."),
-			CompletedFormations,
-			Placements.Num());
+		Landmarks->NotifyMapInitializationReady();
 	}
 	UE_LOG(LogTemp, Display,
 		TEXT("MassUnitInHere LEVEL_INIT completed %d/%d formations (%lld entities) before network simulation."),
@@ -311,7 +249,11 @@ bool AMassUnitInHere::InitializeLevelUnits(const bool bForceSynchronous)
 		return false;
 	}
 	const FSoftObjectPath BaseConfig(AgentConfig->GetPathName());
-	const FSoftObjectPath CountryConfig = RTSUnitTypeProtocol::ResolveCountryTankConfig(this, Team, BaseConfig);
+	const FSoftObjectPath CountryConfig = RTSUnitTypeProtocol::ResolveFactionUnitConfig(this, Team, BaseConfig);
+	if (CountryConfig.IsNull())
+	{
+		return false;
+	}
 	if (CountryConfig != BaseConfig)
 	{
 		if (UMassBattleAgentConfigDataAsset* Variant = Cast<UMassBattleAgentConfigDataAsset>(CountryConfig.TryLoad()))
@@ -320,7 +262,7 @@ bool AMassUnitInHere::InitializeLevelUnits(const bool bForceSynchronous)
 		}
 		else
 		{
-			UE_LOG(LogTemp, Warning, TEXT("MassUnitInHere [%s] country tank config missing: %s"),
+			UE_LOG(LogTemp, Warning, TEXT("MassUnitInHere [%s] faction config missing: %s"),
 				*GetName(), *CountryConfig.ToString());
 		}
 	}
@@ -351,23 +293,12 @@ bool AMassUnitInHere::InitializeLevelUnits(const bool bForceSynchronous)
 	Shape.Spacing = FVector2D(SpawnSpacing, SpawnSpacing);
 
 	FVector SpawnLocation = GetActorLocation();
-	const float FormationRadiusUU = Shape.Region.Size() * 0.5f;
-	if (!FRTSMoveNavigationProviderRegistry::ResolveInitialSpawnLocation(
-			this,
-			AgentConfig,
-			SpawnLocation,
-			FormationRadiusUU,
-			SpawnLocation))
-	{
-		if (PreviewMeshComponent)
-		{
-			PreviewMeshComponent->SetHiddenInGame(true);
-		}
-		UE_LOG(LogTemp, Error,
-			TEXT("MassUnitInHere [%s] rejected: no legal terrain-domain location exists for its complete formation."),
-			*GetName());
-		return false;
-	}
+	FRTSMoveNavigationProviderRegistry::ResolveInitialSpawnLocation(
+		this,
+		AgentConfig,
+		SpawnLocation,
+		0.0f,
+		SpawnLocation);
 
 	if (!bForceSynchronous && bDeferLargeSpawns
 		&& SafeQuantity > FMath::Max(1, AgentsPerSpawnStep))
@@ -427,6 +358,12 @@ void AMassUnitInHere::HandleDeferredSpawnFinished(const TArray<FEntityHandle>& S
 	Destroy();
 }
 
+AMassUnitInHere::FResolveSpawnBehavior& AMassUnitInHere::OnResolveSpawnBehavior()
+{
+	static FResolveSpawnBehavior Resolver;
+	return Resolver;
+}
+
 void AMassUnitInHere::ApplySpawnOverrides(const TArray<FEntityHandle>& SpawnedEntities)
 {
 	UWorld* World = GetWorld();
@@ -435,15 +372,25 @@ void AMassUnitInHere::ApplySpawnOverrides(const TArray<FEntityHandle>& SpawnedEn
 		return;
 	}
 
-	if ((HealthOverride > 0.f || bOverrideHealthBarVisibility)
-		&& SpawnedEntities.Num() > 0)
+	if (SpawnedEntities.IsEmpty())
+	{
+		return;
+	}
+
+	const FResolveSpawnBehavior& Resolver = OnResolveSpawnBehavior();
+	const FSpawnBehavior SpawnBehavior = Resolver.IsBound() ? Resolver.Execute(*this) : FSpawnBehavior();
+	if (SpawnBehavior || HealthOverride > 0.f || bOverrideHealthBarVisibility)
 	{
 		if (UMassEntitySubsystem* EntitySubsystem = World->GetSubsystem<UMassEntitySubsystem>())
 		{
 			FMassEntityManager& EntityManager = EntitySubsystem->GetMutableEntityManager();
 			for (const FEntityHandle& Handle : SpawnedEntities)
 			{
-				if (HealthOverride > 0.f)
+				if (SpawnBehavior)
+				{
+					SpawnBehavior(EntityManager, Handle);
+				}
+				else if (HealthOverride > 0.f)
 				{
 					if (FHealth* HealthFragment = EntityManager.GetFragmentDataPtr<FHealth>(Handle))
 					{

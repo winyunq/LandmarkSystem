@@ -5,6 +5,7 @@
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/Texture2D.h"
 #include "EngineUtils.h"
 #include "LandscapeProxy.h"
 #include "Kismet/GameplayStatics.h"
@@ -1465,6 +1466,17 @@ void ULandmarkSubsystem::ConfigureCityFlagMaterialIfReady()
 		return;
 	}
 
+	const TCHAR* FlagAtlasPath = ActiveFlagSetIndex == 1
+		? TEXT("/Game/Unit/Actor/Building/City/Common_City_Settlement/Source/Flags/T_WW2_EuropeCityFlags.T_WW2_EuropeCityFlags")
+		: TEXT("/Game/Unit/Actor/Building/City/Common_City_Settlement/Source/Flags/T_WW2_EastAsiaCityFlags.T_WW2_EastAsiaCityFlags");
+	UTexture2D* FlagAtlas = LoadObject<UTexture2D>(nullptr, FlagAtlasPath);
+	if (!FlagAtlas)
+	{
+		UE_LOG(LogLandmarkSystem, Error, TEXT("LandmarkSubsystem: Could not load city flag atlas [%s]."), FlagAtlasPath);
+		bCityFlagMaterialConfigured = true;
+		return;
+	}
+
 	// Editor worlds may coexist with different theater flag sets, so keep their
 	// mesh material tables isolated. Cooked builds cannot duplicate a static
 	// mesh whose NavCollision was stripped from the package: serializing that
@@ -1482,46 +1494,31 @@ void ULandmarkSubsystem::ConfigureCityFlagMaterialIfReady()
 		return;
 	}
 	TArray<FStaticMaterial> RuntimeMaterials = RuntimeMesh->GetStaticMaterials();
-
-	bool bFoundFlagSetParameter = false;
-	const FMaterialParameterInfo FlagSetParameter(TEXT("FlagSetIndex"));
-	for (int32 MaterialIndex = 0;
-		MaterialIndex < SourceMesh->GetStaticMaterials().Num();
-		++MaterialIndex)
-	{
-		if (!RuntimeMaterials.IsValidIndex(MaterialIndex))
-		{
-			continue;
-		}
-		UMaterialInterface* SourceMaterial = SourceMesh->GetMaterial(MaterialIndex);
-		float ExistingValue = 0.0f;
-		if (!SourceMaterial
-			|| !SourceMaterial->GetScalarParameterValue(FlagSetParameter, ExistingValue))
-		{
-			continue;
-		}
-
-		UMaterialInstanceDynamic* DynamicMaterial =
-			UMaterialInstanceDynamic::Create(SourceMaterial, CityRenderer);
-		if (!DynamicMaterial)
-		{
-			continue;
-		}
-		DynamicMaterial->SetScalarParameterValue(
-			FlagSetParameter.Name,
-			static_cast<float>(ActiveFlagSetIndex));
-		RuntimeMaterials[MaterialIndex].MaterialInterface = DynamicMaterial;
-		bFoundFlagSetParameter = true;
-	}
-
-	if (!bFoundFlagSetParameter)
+	const int32 FlagMaterialIndex = RuntimeMesh->GetMaterialIndex(TEXT("M_CityFlagTeam_Source_LOD0_0"));
+	UMaterialInterface* SourceMaterial = RuntimeMesh->GetMaterial(FlagMaterialIndex);
+	if (!RuntimeMaterials.IsValidIndex(FlagMaterialIndex) || !SourceMaterial)
 	{
 		UE_LOG(LogLandmarkSystem, Error,
-			TEXT("LandmarkSubsystem: City mesh [%s] has no FlagSetIndex material parameter."),
+			TEXT("LandmarkSubsystem: City mesh [%s] has no flag cloth material slot."),
 			*SourceMesh->GetPathName());
 		bCityFlagMaterialConfigured = true;
 		return;
 	}
+
+	UMaterialInstanceDynamic* DynamicMaterial = Cast<UMaterialInstanceDynamic>(SourceMaterial);
+	if (!DynamicMaterial)
+	{
+		DynamicMaterial = UMaterialInstanceDynamic::Create(SourceMaterial, CityRenderer);
+	}
+	if (!DynamicMaterial)
+	{
+		return;
+	}
+	const FName FlagColorParameter(TEXT("BaseColorTex"));
+	DynamicMaterial->SetTextureParameterValue(FlagColorParameter, FlagAtlas);
+	DynamicMaterial->SetTextureParameterValueByInfo(
+		FMaterialParameterInfo(FlagColorParameter, EMaterialParameterAssociation::LayerParameter, 0), FlagAtlas);
+	RuntimeMaterials[FlagMaterialIndex].MaterialInterface = DynamicMaterial;
 
 	RuntimeMesh->SetStaticMaterials(RuntimeMaterials);
 	ActiveCityRuntimeMesh = RuntimeMesh;
@@ -1535,8 +1532,8 @@ void ULandmarkSubsystem::ConfigureCityFlagMaterialIfReady()
 	}
 	bCityFlagMaterialConfigured = true;
 	UE_LOG(LogLandmarkSystem, Log,
-		TEXT("LandmarkSubsystem: City flag material set to theater %d on renderer subtype %d."),
-		ActiveFlagSetIndex,
+		TEXT("LandmarkSubsystem: City flag atlas [%s] applied to renderer subtype %d."),
+		*FlagAtlas->GetPathName(),
 		CityConfig->SubType.Index);
 }
 
@@ -1889,6 +1886,7 @@ bool ULandmarkSubsystem::TransferLandmarkTeam(
 	UMassBattleTagHelpers::AddEntityTeamTagByIndexDeferred(
 		World, NewTeamIndex, Landmark->EntityHandle);
 	Landmark->Team = NewTeamIndex;
+	MoveCityIndexEntry(Landmark, PreviousTeam, NewTeamIndex);
 	BumpLandmarkRevision();
 	UpdateCityFlagTeam(Landmark->EntityHandle, NewTeamIndex);
 	TriggerCityFlagUpdateAnimation(Landmark->EntityHandle);
@@ -1919,6 +1917,8 @@ void ULandmarkSubsystem::Deinitialize()
 	OnVictoryPointsResetNative.Clear();
 	OnVictoryPointsSettledNative.Clear();
 	RegisteredLandmarks.Empty();
+	AllCities.Empty();
+	CitiesByTeam.Empty();
 	LandmarkText.Empty();
 	CityFlagEntities.Empty();
 	CityHealthSamples.Empty();
@@ -1961,6 +1961,10 @@ void ULandmarkSubsystem::RegisterLandmark(const FLandmarkInstanceData& Data)
 
 	// 纯数据注册，城市 Agent 的 Mass Entity 由 SpawnCityAgents 统一创建
 	RegisteredLandmarks.Add(SafeID, NewData);
+	if (!bDeferCityIndexRebuild)
+	{
+		RebuildCityIndices();
+	}
 	ReportVictoryPointsDelta(NewData, 1);
 	PrepareLandmarkText(SafeID, NewData);
 	BumpLandmarkRevision();
@@ -1998,6 +2002,7 @@ void ULandmarkSubsystem::UpdateLandmark(const FString& ID, const FLandmarkInstan
 	{
 		ReportVictoryPointsDelta(RegisteredLandmarks[ID], -1);
 		RegisteredLandmarks[ID] = NewData;
+		RebuildCityIndices();
 		ReportVictoryPointsDelta(NewData, 1);
 		PrepareLandmarkText(ID, NewData);
 		BumpLandmarkRevision();
@@ -2025,6 +2030,7 @@ void ULandmarkSubsystem::UnregisterLandmark(const FString& ID)
 
 	if (RegisteredLandmarks.Remove(ID) > 0)
 	{
+		RebuildCityIndices();
 		LandmarkText.Remove(ID);
 		BumpLandmarkRevision();
 		OnVictoryPointsSettledNative.Broadcast();
@@ -2036,6 +2042,8 @@ void ULandmarkSubsystem::UnregisterAll()
 	if (!RegisteredLandmarks.IsEmpty())
 	{
 		RegisteredLandmarks.Empty();
+		AllCities.Empty();
+		CitiesByTeam.Empty();
 		OnVictoryPointsResetNative.Broadcast();
 		LandmarkText.Empty();
 		BumpLandmarkRevision();
@@ -2086,6 +2094,8 @@ bool ULandmarkSubsystem::LoadLandmarksFromFile(const FString& FileName)
     if (FJsonSerializer::Deserialize(Reader, JsonArray))
     {
         RegisteredLandmarks.Reset();
+        AllCities.Reset();
+        CitiesByTeam.Reset();
         OnVictoryPointsResetNative.Broadcast();
         LandmarkText.Reset();
         BumpLandmarkRevision();
@@ -2172,11 +2182,15 @@ bool ULandmarkSubsystem::LoadLandmarksFromFile(const FString& FileName)
             }
         }
 
+
         ApplyCityNameLocalizationTable(FileName, LoadedLandmarks);
-        for (const FLandmarkInstanceData& Data : LoadedLandmarks)
+        bDeferCityIndexRebuild = true;
+        for (FLandmarkInstanceData& Data : LoadedLandmarks)
         {
             RegisterLandmark(Data);
         }
+        bDeferCityIndexRebuild = false;
+        RebuildCityIndices();
 
         return true;
     }
@@ -2414,6 +2428,7 @@ void ULandmarkSubsystem::SerializeWorldSnapshot(
     }
     if (Ar.IsLoading() && !Ar.IsError())
     {
+        RebuildCityIndices();
         RebuildLandmarkText();
         RebuildSpatialGrid();
         VisibleLandmarkIDs.Reset();
@@ -2773,4 +2788,95 @@ bool ULandmarkSubsystem::ProjectWorldLocationToScreen(const FVector& WorldLocati
 		return PC->ProjectWorldLocationToScreen(WorldLocation, OutScreenPosition, true);
 	}
 	return false;
+}
+
+TArray<FLandmarkInstanceData> ULandmarkSubsystem::GetLandmarksForTeam(const int32 TeamIndex) const
+{
+	TArray<FLandmarkInstanceData> Result;
+	for (const TPair<FString, FLandmarkInstanceData>& Pair : RegisteredLandmarks)
+	{
+		if (Pair.Value.Team == TeamIndex)
+		{
+			Result.Add(Pair.Value);
+		}
+	}
+	return Result;
+}
+
+TArray<FLandmarkInstanceData> ULandmarkSubsystem::GetLandmarksForTeams(const TConstArrayView<int32> TeamIndices) const
+{
+	TArray<FLandmarkInstanceData> Result;
+	for (const TPair<FString, FLandmarkInstanceData>& Pair : RegisteredLandmarks)
+	{
+		if (TeamIndices.Contains(Pair.Value.Team))
+		{
+			Result.Add(Pair.Value);
+		}
+	}
+	return Result;
+}
+
+void ULandmarkSubsystem::RebuildCityIndices()
+{
+	AllCities.Reset();
+	CitiesByTeam.Reset();
+	AllCities.Reserve(RegisteredLandmarks.Num());
+	for (const TPair<FString, FLandmarkInstanceData>& Pair : RegisteredLandmarks)
+	{
+		const FLandmarkInstanceData& Data = Pair.Value;
+		if (!Data.Type.StartsWith(TEXT("City")))
+		{
+			continue;
+		}
+		AllCities.Add(&Data);
+		CitiesByTeam.FindOrAdd(Data.Team).Add(&Data);
+	}
+	auto SortById = [](const FLandmarkInstanceData& A, const FLandmarkInstanceData& B)
+	{
+		return A.ID < B.ID;
+	};
+	AllCities.Sort(SortById);
+	for (TPair<int32, TArray<const FLandmarkInstanceData*>>& Pair : CitiesByTeam)
+	{
+		Pair.Value.Sort(SortById);
+	}
+}
+
+void ULandmarkSubsystem::MoveCityIndexEntry(
+	const FLandmarkInstanceData* Landmark,
+	const int32 PreviousTeam,
+	const int32 NewTeam)
+{
+	if (!Landmark || PreviousTeam == NewTeam || !Landmark->Type.StartsWith(TEXT("City")))
+	{
+		return;
+	}
+	if (TArray<const FLandmarkInstanceData*>* OldList = CitiesByTeam.Find(PreviousTeam))
+	{
+		OldList->RemoveSingle(Landmark);
+		if (OldList->IsEmpty())
+		{
+			CitiesByTeam.Remove(PreviousTeam);
+		}
+	}
+	TArray<const FLandmarkInstanceData*>& NewList = CitiesByTeam.FindOrAdd(NewTeam);
+	int32 InsertIndex = 0;
+	while (InsertIndex < NewList.Num() && NewList[InsertIndex]->ID < Landmark->ID)
+	{
+		++InsertIndex;
+	}
+	if (InsertIndex >= NewList.Num() || NewList[InsertIndex] != Landmark)
+	{
+		NewList.Insert(Landmark, InsertIndex);
+	}
+}
+
+const TArray<const FLandmarkInstanceData*>& ULandmarkSubsystem::GetCitiesForTeam(const int32 TeamIndex) const
+{
+	static const TArray<const FLandmarkInstanceData*> EmptyCities;
+	if (const TArray<const FLandmarkInstanceData*>* Found = CitiesByTeam.Find(TeamIndex))
+	{
+		return *Found;
+	}
+	return EmptyCities;
 }
