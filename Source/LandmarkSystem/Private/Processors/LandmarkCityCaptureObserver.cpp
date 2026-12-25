@@ -6,7 +6,6 @@
 #include "Engine/World.h"
 #include "LandmarkMassTags.h"
 #include "LandmarkSubsystem.h"
-#include "MassAPISubsystem.h"
 #include "MassExecutionContext.h"
 #include "TimerManager.h"
 
@@ -63,34 +62,14 @@ void ULandmarkCityCaptureObserver::Execute(
 					: nullptr;
 				const FMassEntityHandle CityEntity =
 					ChunkContext.GetEntity(EntityIt);
-				if (CapturingTeam)
-				{
-					const int32 CapturingTeamIndex = CapturingTeam->index;
-					const TWeakObjectPtr<ULandmarkSubsystem> WeakLandmarks(Landmarks);
-					World->GetTimerManager().SetTimerForNextTick(
-						FTimerDelegate::CreateLambda(
-							[WeakLandmarks, CityEntity, CapturingTeamIndex]()
-							{
-								ULandmarkSubsystem* DeferredLandmarks =
-									WeakLandmarks.Get();
-								if (!DeferredLandmarks
-									|| !DeferredLandmarks->CaptureCityFromLethalDamage(
-										FEntityHandle(CityEntity),
-										CapturingTeamIndex))
-								{
-									return;
-								}
-
-								if (UMassAPISubsystem* MassAPI =
-									UMassAPISubsystem::GetPtr(DeferredLandmarks))
-								{
-									if (MassAPI->HasTag<FDyingTag>(CityEntity))
-									{
-										MassAPI->RemoveTag<FDyingTag>(CityEntity);
-									}
-								}
-							}));
-				}
+				// A projectile can outlive its instigator. Every lethal edge must
+				// finish the city's death cycle, even if ownership cannot change.
+				const int32 Team = CapturingTeam ? int32(CapturingTeam->index) : INDEX_NONE;
+				World->GetTimerManager().SetTimerForNextTick(
+					FTimerDelegate::CreateWeakLambda(Landmarks, [Landmarks, CityEntity, Team]()
+					{
+						Landmarks->CaptureCityFromLethalDamage(FEntityHandle(CityEntity), Team);
+					}));
 			}
 		});
 }

@@ -71,7 +71,6 @@
 #include "HAL/IConsoleManager.h"
 #include "Stats/Stats.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
-#include "Misc/Crc.h"
 #include "Internationalization/Culture.h"
 #include "Internationalization/Internationalization.h"
 #include "SceneView.h"
@@ -91,6 +90,27 @@ CSV_DEFINE_CATEGORY(LandmarkLabels, true);
 namespace
 {
 	
+
+	// Only legacy cities without a key need a name. World X is north, Y is east.
+	FString MissingCityKey(const FLandmarkInstanceData& City, const FString& BaseName,
+		TFunctionRef<const FLandmarkInstanceData*(const FString&)> Find)
+	{
+		FString Name = BaseName.TrimStartAndEnd();
+		if (Name.IsEmpty()) Name = TEXT("未命名城市");
+		const FLandmarkInstanceData* Other = Find(Name);
+		if (!Other) return Name;
+
+		const double North = City.X - Other->X, East = City.Y - Other->Y;
+		const TCHAR* Direction = FMath::Abs(North) > FMath::Abs(East)
+			? (North > 0 ? TEXT("北") : TEXT("南"))
+			: (East > 0 ? TEXT("东") : East < 0 ? TEXT("西") : TEXT("同名"));
+		FString Key = FString::Printf(TEXT("%s（%s）"), *Name, Direction);
+		for (int32 Number = 2; Find(Key); ++Number)
+		{
+			Key = FString::Printf(TEXT("%s（%s%d）"), *Name, Direction, Number);
+		}
+		return Key;
+	}
 
 	void AddCultureCandidate(TArray<FString>& Candidates, const FString& Candidate)
 	{
@@ -1644,9 +1664,7 @@ bool ULandmarkSubsystem::CaptureCityFromLethalDamage(
 	UMassEntitySubsystem* EntitySubsystem =
 		World ? World->GetSubsystem<UMassEntitySubsystem>() : nullptr;
 	FLandmarkInstanceData* Landmark = FindMutableLandmarkByEntity(CityEntity);
-	if (!EntitySubsystem || !Landmark
-		|| CapturingTeamIndex <= 0 || CapturingTeamIndex > 37
-		|| CapturingTeamIndex == Landmark->Team)
+	if (!EntitySubsystem || !Landmark)
 	{
 		return false;
 	}
@@ -1702,6 +1720,17 @@ bool ULandmarkSubsystem::CaptureCityFromLethalDamage(
 		ClearBattleFlag(EBattleFlags::PendingDestroy);
 	}
 
+	// Cities persist. Re-arm the lethal-damage observer even when a late
+	// hit belongs to the new owner or the attacker has already been removed.
+	if (auto* Mass = UMassAPISubsystem::GetPtr(this); Mass && Mass->HasTag<FDyingTag>(CityEntity))
+		Mass->RemoveTag<FDyingTag>(CityEntity);
+	if (CapturingTeamIndex <= 0 || CapturingTeamIndex > 37 || CapturingTeamIndex == PreviousTeam)
+	{
+		UE_LOG(LogLandmarkSystem, Display,
+			TEXT("City lethal event resolved without transfer: owner=%d instigator=%d restored=%.1f."),
+			PreviousTeam, CapturingTeamIndex, RestoredHealth);
+		return false;
+	}
 	if (!TransferLandmarkTeam(LandmarkId, CapturingTeamIndex))
 	{
 		return false;
@@ -1934,7 +1963,9 @@ void ULandmarkSubsystem::RegisterLandmark(const FLandmarkInstanceData& Data)
 	FString SafeID = Data.ID;
 	if (SafeID.IsEmpty())
 	{
-		SafeID = FGuid::NewGuid().ToString();
+		SafeID = Data.Type.StartsWith(TEXT("City"))
+			? MissingCityKey(Data, Data.Name, [this](const FString& Key) { return RegisteredLandmarks.Find(Key); })
+			: FGuid::NewGuid().ToString();
 	}
     
     // Check if exists
@@ -2057,10 +2088,7 @@ bool ULandmarkSubsystem::LoadLandmarksFromFile(const FString& FileName)
     const FString BaseLandmarkPath = MapDataDirectory / FileName;
     FString RelativePath = BaseLandmarkPath;
 
-    // A culture-specific full map is the most direct way to consume the
-    // multilingual city package. Only presentation fields are expected to
-    // differ; stable IDs below deliberately use the configured base file and
-    // record index instead of the localized name.
+    // Localized maps share the base map's explicit keys and record order.
     for (const FString& Culture : GetLandmarkCultureCandidates(FString()))
     {
         if (!IsSafeCultureDirectory(Culture))
@@ -2102,38 +2130,9 @@ bool ULandmarkSubsystem::LoadLandmarksFromFile(const FString& FileName)
         SpatialGrid.Reset();
         const ULandmarkSettings* Settings = ULandmarkSettings::Get();
 
-        // Preserve the legacy no-ID hash across localization. A localized full
-        // file may change Name, but its identity name comes from the configured
-        // base map at the same record index.
-        TArray<FString> BaseIdentityNames;
-        if (!RelativePath.Equals(BaseLandmarkPath, ESearchCase::IgnoreCase))
-        {
-            FString BaseJsonString;
-            TArray<TSharedPtr<FJsonValue>> BaseJsonArray;
-            if (FFileHelper::LoadFileToString(
-                    BaseJsonString,
-                    *BaseLandmarkPath)
-                && FJsonSerializer::Deserialize(
-                    TJsonReaderFactory<>::Create(BaseJsonString),
-                    BaseJsonArray))
-            {
-                BaseIdentityNames.SetNum(BaseJsonArray.Num());
-                for (int32 BaseIndex = 0;
-                    BaseIndex < BaseJsonArray.Num();
-                    ++BaseIndex)
-                {
-                    const TSharedPtr<FJsonObject>* BaseObjectPtr = nullptr;
-                    if (BaseJsonArray[BaseIndex].IsValid()
-                        && BaseJsonArray[BaseIndex]->TryGetObject(BaseObjectPtr)
-                        && BaseObjectPtr)
-                    {
-                        (*BaseObjectPtr)->TryGetStringField(
-                            TEXT("Name"),
-                            BaseIdentityNames[BaseIndex]);
-                    }
-                }
-            }
-        }
+        bool bReadBase = !RelativePath.Equals(BaseLandmarkPath, ESearchCase::IgnoreCase);
+        TArray<TSharedPtr<FJsonValue>> BaseRows;
+        TArray<TPair<int32, FString>> MissingNames;
 
         TArray<FLandmarkInstanceData> LoadedLandmarks;
         LoadedLandmarks.Reserve(JsonArray.Num());
@@ -2150,21 +2149,35 @@ bool ULandmarkSubsystem::LoadLandmarksFromFile(const FString& FileName)
                 Data.X = (double)(*ObjectPtr)->GetNumberField(TEXT("Y")); 
                 Data.Y = (double)(*ObjectPtr)->GetNumberField(TEXT("X"));
                 
-                // Stable fallback ID: loading the same map again must identify the same city.
                 if (Data.ID.IsEmpty())
                 {
-                    const FString& BaseIdentityName =
-                        BaseIdentityNames.IsValidIndex(RecordIndex)
-                        && !BaseIdentityNames[RecordIndex].IsEmpty()
-                            ? BaseIdentityNames[RecordIndex]
-                            : Data.Name;
-                    const FString StableKey = FString::Printf(
-                        TEXT("%s|%s|%.3f|%.3f"),
-                        *Data.Type,
-                        *BaseIdentityName,
-                        Data.X,
-                        Data.Y);
-                    Data.ID = FString::Printf(TEXT("City_%08X"), FCrc::StrCrc32(*StableKey));
+                    // Read the base file only for legacy translations lacking keys.
+                    if (bReadBase)
+                    {
+                        bReadBase = false;
+                        FString BaseJson;
+                        if (FFileHelper::LoadFileToString(BaseJson, *BaseLandmarkPath)
+                            && !FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(BaseJson), BaseRows))
+                            BaseRows.Reset();
+                    }
+                    FString BaseName;
+                    const TSharedPtr<FJsonObject>* Base = nullptr;
+                    if (BaseRows.IsValidIndex(RecordIndex) && BaseRows[RecordIndex].IsValid()
+                        && BaseRows[RecordIndex]->TryGetObject(Base) && Base)
+                    {
+                        (*Base)->TryGetStringField(TEXT("ID"), Data.ID);
+                        (*Base)->TryGetStringField(TEXT("Name"), BaseName);
+                    }
+                    if (BaseName.IsEmpty()) BaseName = Data.Name;
+                    if (Data.ID.IsEmpty())
+                    {
+                        if (Data.Type.StartsWith(TEXT("City")))
+                            MissingNames.Emplace(LoadedLandmarks.Num(), MoveTemp(BaseName));
+                        else
+                            // Keep keyless regions and rivers deterministic across peers.
+                            Data.ID = FString::Printf(TEXT("%s|%s|%.3f|%.3f"),
+                                *Data.Type, *BaseName, Data.X, Data.Y);
+                    }
                 }
 
                 if (Settings && Settings->bForceNeutralCityOwnership)
@@ -2183,6 +2196,20 @@ bool ULandmarkSubsystem::LoadLandmarksFromFile(const FString& FileName)
         }
 
 
+        // Reserve explicit keys first, including records later in the file.
+        if (!MissingNames.IsEmpty())
+        {
+            TMap<FString, const FLandmarkInstanceData*> Used;
+            for (const auto& Data : LoadedLandmarks)
+                if (!Data.ID.IsEmpty()) Used.Add(Data.ID, &Data);
+            for (const auto& Entry : MissingNames)
+            {
+                auto& City = LoadedLandmarks[Entry.Key];
+                City.ID = MissingCityKey(City, Entry.Value,
+                    [&Used](const FString& Key) { return Used.FindRef(Key); });
+                Used.Add(City.ID, &City);
+            }
+        }
         ApplyCityNameLocalizationTable(FileName, LoadedLandmarks);
         bDeferCityIndexRebuild = true;
         for (FLandmarkInstanceData& Data : LoadedLandmarks)
